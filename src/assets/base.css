@@ -1,0 +1,40 @@
+:root {
+  --color-background: #f5ead7;
+  --color-surface: #fffaf0;
+  --color-heading: #1f2a24;
+  --color-text: #352c22;
+  --color-muted: #746959;
+  --color-border: rgba(82, 62, 38, 0.16);
+  --color-accent: #9b4d20;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  color: var(--color-text);
+  background:
+    radial-gradient(circle at top left, rgba(255, 212, 128, 0.7), transparent 34rem),
+    radial-gradient(circle at bottom right, rgba(99, 78, 52, 0.24), transparent 30rem),
+    linear-gradient(135deg, #f9efd9 0%, #ead7b9 100%);
+  font-family:
+    Avenir Next,
+    Trebuchet MS,
+    Verdana,
+    sans-serif;
+  line-height: 1.5;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input {
+  font: inherit;
+}
