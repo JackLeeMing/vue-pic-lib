@@ -24,6 +24,19 @@ export interface ResolvedPhotoSrc {
   objectUrl?: string
 }
 
+export interface BackupBlobRecord {
+  id: string
+  mimeType: string
+  dataBase64: string
+}
+
+export interface PhotoLibraryBackup {
+  version: 1
+  exportedAt: number
+  photos: PhotoRecord[]
+  blobs: BackupBlobRecord[]
+}
+
 const DB_NAME = 'vue-pic-lib'
 const DB_VERSION = 1
 const PHOTO_STORE = 'photos'
@@ -85,6 +98,123 @@ function transactionDone(transaction: IDBTransaction) {
   })
 }
 
+async function getAllPhotos() {
+  const db = await openPhotoDatabase()
+  const transaction = db.transaction(PHOTO_STORE, 'readonly')
+  const records = await requestToPromise<PhotoRecord[]>(
+    transaction.objectStore(PHOTO_STORE).getAll(),
+  )
+  await transactionDone(transaction)
+
+  return records
+}
+
+async function blobToBase64(blob: Blob) {
+  if (typeof blob.arrayBuffer === 'function') {
+    const buffer = await blob.arrayBuffer()
+    const bytes = new Uint8Array(buffer)
+    let binary = ''
+
+    for (const byte of bytes) {
+      binary += String.fromCharCode(byte)
+    }
+
+    return btoa(binary)
+  }
+
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+
+    reader.onload = () => {
+      const result = reader.result
+
+      if (typeof result !== 'string') {
+        reject(new Error('Failed to read blob data'))
+        return
+      }
+
+      const separator = result.indexOf(',')
+      resolve(separator >= 0 ? result.slice(separator + 1) : result)
+    }
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read blob data'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+function base64ToBlob(dataBase64: string, mimeType: string) {
+  const binary = atob(dataBase64)
+  const bytes = new Uint8Array(binary.length)
+
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index)
+  }
+
+  return new Blob([bytes], { type: mimeType })
+}
+
+function assertPhotoRecord(value: unknown): asserts value is PhotoRecord {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid backup photo record')
+  }
+
+  const photo = value as Partial<PhotoRecord>
+
+  if (
+    typeof photo.id !== 'string' ||
+    typeof photo.name !== 'string' ||
+    (photo.sourceType !== 'url' && photo.sourceType !== 'local') ||
+    typeof photo.url !== 'string' ||
+    typeof photo.createdAt !== 'number'
+  ) {
+    throw new Error('Invalid backup photo record')
+  }
+}
+
+function assertBackupBlobRecord(value: unknown): asserts value is BackupBlobRecord {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid backup blob record')
+  }
+
+  const blob = value as Partial<BackupBlobRecord>
+
+  if (
+    typeof blob.id !== 'string' ||
+    typeof blob.mimeType !== 'string' ||
+    typeof blob.dataBase64 !== 'string'
+  ) {
+    throw new Error('Invalid backup blob record')
+  }
+}
+
+function assertPhotoLibraryBackup(value: unknown): asserts value is PhotoLibraryBackup {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid backup file')
+  }
+
+  const backup = value as Partial<PhotoLibraryBackup>
+
+  if (backup.version !== 1 || !Array.isArray(backup.photos) || !Array.isArray(backup.blobs)) {
+    throw new Error('Unsupported backup file')
+  }
+
+  for (const photo of backup.photos) {
+    assertPhotoRecord(photo)
+  }
+
+  for (const blob of backup.blobs) {
+    assertBackupBlobRecord(blob)
+  }
+
+  const blobIds = new Set(backup.blobs.map((blob) => blob.id))
+  const missingLocalBlob = backup.photos.find(
+    (photo) => photo.sourceType === 'local' && !blobIds.has(photo.url),
+  )
+
+  if (missingLocalBlob) {
+    throw new Error(`Missing local image data for ${missingLocalBlob.name}`)
+  }
+}
+
 export async function createUrlPhoto(input: { name: string; url: string }) {
   const name = input.name.trim()
   const url = input.url.trim()
@@ -126,7 +256,7 @@ export async function createLocalPhoto(input: { name: string; file: File }) {
 
   const blobRecord: PhotoBlobRecord = {
     id: createId(),
-    blob: input.file,
+    blob: new Blob([input.file], { type: input.file.type }),
     mimeType: input.file.type,
   }
   const photo: PhotoRecord = {
@@ -149,12 +279,7 @@ export async function createLocalPhoto(input: { name: string; file: File }) {
 export async function listPhotosPage(input: { page: number; pageSize: number }): Promise<PhotoPage> {
   const page = Math.max(1, input.page)
   const pageSize = Math.max(1, input.pageSize)
-  const db = await openPhotoDatabase()
-  const transaction = db.transaction(PHOTO_STORE, 'readonly')
-  const records = await requestToPromise<PhotoRecord[]>(
-    transaction.objectStore(PHOTO_STORE).getAll(),
-  )
-  await transactionDone(transaction)
+  const records = await getAllPhotos()
 
   const sorted = records.sort((a, b) => b.createdAt - a.createdAt)
   const start = (page - 1) * pageSize
@@ -208,6 +333,67 @@ export function revokeResolvedPhoto(resolved: ResolvedPhotoSrc) {
   if (resolved.objectUrl) {
     URL.revokeObjectURL(resolved.objectUrl)
   }
+}
+
+export async function exportPhotoLibraryBackup(): Promise<PhotoLibraryBackup> {
+  const photos = await getAllPhotos()
+  const localPhotos = photos.filter((photo) => photo.sourceType === 'local')
+  const db = await openPhotoDatabase()
+  const transaction = db.transaction(BLOB_STORE, 'readonly')
+  const blobStore = transaction.objectStore(BLOB_STORE)
+  const blobRecords: PhotoBlobRecord[] = []
+
+  for (const photo of localPhotos) {
+    const blobRecord = await requestToPromise<PhotoBlobRecord | undefined>(
+      blobStore.get(photo.url),
+    )
+
+    if (!blobRecord) {
+      throw new Error(`Missing local image data for ${photo.name}`)
+    }
+
+    blobRecords.push(blobRecord)
+  }
+
+  await transactionDone(transaction)
+
+  const blobs = await Promise.all(
+    blobRecords.map(async (blobRecord) => ({
+      id: blobRecord.id,
+      mimeType: blobRecord.mimeType,
+      dataBase64: await blobToBase64(blobRecord.blob),
+    })),
+  )
+
+  return {
+    version: 1,
+    exportedAt: Date.now(),
+    photos,
+    blobs,
+  }
+}
+
+export async function importPhotoLibraryBackup(input: unknown) {
+  assertPhotoLibraryBackup(input)
+
+  const db = await openPhotoDatabase()
+  const transaction = db.transaction([BLOB_STORE, PHOTO_STORE], 'readwrite')
+  const blobStore = transaction.objectStore(BLOB_STORE)
+  const photoStore = transaction.objectStore(PHOTO_STORE)
+
+  for (const blob of input.blobs) {
+    blobStore.put({
+      id: blob.id,
+      mimeType: blob.mimeType,
+      blob: base64ToBlob(blob.dataBase64, blob.mimeType),
+    } satisfies PhotoBlobRecord)
+  }
+
+  for (const photo of input.photos) {
+    photoStore.put(photo)
+  }
+
+  await transactionDone(transaction)
 }
 
 export async function resetPhotoLibraryForTests() {

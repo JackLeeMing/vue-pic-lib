@@ -1,15 +1,27 @@
-import 'fake-indexeddb/auto'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import {
+const nativeBlob = (await new Response('').blob()).constructor as typeof Blob
+Object.defineProperty(globalThis, 'Blob', {
+  value: nativeBlob,
+  configurable: true,
+})
+await import('fake-indexeddb/auto')
+
+const {
   createLocalPhoto,
   createUrlPhoto,
   deletePhoto,
+  exportPhotoLibraryBackup,
+  importPhotoLibraryBackup,
   listPhotosPage,
   resolvePhotoImageSrc,
   resetPhotoLibraryForTests,
   revokeResolvedPhoto,
-} from './photoLibrary'
+} = await import('./photoLibrary')
+
+function createTestImageFile(content: string, type: string) {
+  return new Blob([content], { type }) as File
+}
 
 describe('photoLibrary', () => {
   beforeEach(async () => {
@@ -31,7 +43,7 @@ describe('photoLibrary', () => {
 
   it('stores local uploads as blob records and resolves them to object URLs', async () => {
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:local-photo')
-    const file = new File(['image-bytes'], 'local.png', { type: 'image/png' })
+    const file = createTestImageFile('image-bytes', 'image/png')
 
     const photo = await createLocalPhoto({ name: 'Local', file })
     const resolved = await resolvePhotoImageSrc(photo)
@@ -47,7 +59,7 @@ describe('photoLibrary', () => {
 
   it('deletes local blob data when deleting a local photo', async () => {
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:deleted-photo')
-    const file = new File(['image-bytes'], 'delete-me.jpg', { type: 'image/jpeg' })
+    const file = createTestImageFile('image-bytes', 'image/jpeg')
     const photo = await createLocalPhoto({ name: 'Delete me', file })
 
     await deletePhoto(photo)
@@ -67,5 +79,120 @@ describe('photoLibrary', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:photo')
 
     revokeObjectURL.mockRestore()
+  })
+
+  it('exports local uploaded images with base64 blob data', async () => {
+    const file = createTestImageFile('local-image-bytes', 'image/png')
+    const photo = await createLocalPhoto({ name: 'Backup local', file })
+
+    const backup = await exportPhotoLibraryBackup()
+
+    expect(backup.version).toBe(1)
+    expect(backup.photos).toEqual([photo])
+    expect(backup.blobs).toHaveLength(1)
+    expect(backup.blobs[0]).toMatchObject({
+      id: photo.url,
+      mimeType: 'image/png',
+    })
+    expect(backup.blobs[0]?.dataBase64).toBe(btoa('local-image-bytes'))
+  })
+
+  it('exports multiple local uploaded images without closing the IndexedDB transaction early', async () => {
+    await createLocalPhoto({
+      name: 'First local',
+      file: createTestImageFile('first-image-bytes', 'image/png'),
+    })
+    await createLocalPhoto({
+      name: 'Second local',
+      file: createTestImageFile('second-image-bytes', 'image/jpeg'),
+    })
+
+    const backup = await exportPhotoLibraryBackup()
+
+    expect(backup.photos).toHaveLength(2)
+    expect(backup.blobs.map((blob) => blob.dataBase64).sort()).toEqual(
+      [btoa('first-image-bytes'), btoa('second-image-bytes')].sort(),
+    )
+  })
+
+  it('imports a backup and restores local uploaded image blobs', async () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:restored')
+    const backup = {
+      version: 1 as const,
+      exportedAt: 123,
+      photos: [
+        {
+          id: 'photo-local',
+          name: 'Restored local',
+          sourceType: 'local' as const,
+          url: 'blob-local',
+          createdAt: 456,
+        },
+      ],
+      blobs: [
+        {
+          id: 'blob-local',
+          mimeType: 'image/jpeg',
+          dataBase64: btoa('restored-image-bytes'),
+        },
+      ],
+    }
+
+    await importPhotoLibraryBackup(backup)
+
+    const page = await listPhotosPage({ page: 1, pageSize: 10 })
+    const resolved = await resolvePhotoImageSrc(page.items[0]!)
+
+    expect(page.items[0]).toMatchObject({
+      id: 'photo-local',
+      name: 'Restored local',
+      sourceType: 'local',
+      url: 'blob-local',
+    })
+    expect(resolved.src).toBe('blob:restored')
+    expect(createObjectURL).toHaveBeenCalledTimes(1)
+
+    createObjectURL.mockRestore()
+  })
+
+  it('overwrites existing records when importing matching ids', async () => {
+    await importPhotoLibraryBackup({
+      version: 1,
+      exportedAt: 1,
+      photos: [
+        {
+          id: 'same-id',
+          name: 'Old name',
+          sourceType: 'url',
+          url: 'https://example.com/old.jpg',
+          createdAt: 1,
+        },
+      ],
+      blobs: [],
+    })
+
+    await importPhotoLibraryBackup({
+      version: 1,
+      exportedAt: 2,
+      photos: [
+        {
+          id: 'same-id',
+          name: 'New name',
+          sourceType: 'url',
+          url: 'https://example.com/new.jpg',
+          createdAt: 2,
+        },
+      ],
+      blobs: [],
+    })
+
+    const page = await listPhotosPage({ page: 1, pageSize: 10 })
+
+    expect(page.items).toHaveLength(1)
+    expect(page.items[0]).toMatchObject({
+      id: 'same-id',
+      name: 'New name',
+      url: 'https://example.com/new.jpg',
+    })
   })
 })
