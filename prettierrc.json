@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json.schemastore.org/prettierrc",
+  "printWidth": 140,
+  "tabWidth": 2,
+  "semi": false,
+  "useTabs": false,
+  "quoteProps": "as-needed",
+  "singleQuote": true,
+  "jsxSingleQuote": true,
+  "arrowParens": "always",
+  "eslintIntegration": true,
+  "htmlWhitespaceSensitivity": "ignore",
+  "bracketSameLine": true,
+  "bracketSpacing": true,
+  "trailingComma": "es5",
+  "endOfLine": "lf",
+  "vueIndentScriptAndStyle": false
+}
