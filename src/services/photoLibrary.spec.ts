@@ -9,6 +9,7 @@ await import('fake-indexeddb/auto')
 
 const {
   createLocalPhoto,
+  createLocalPhotos,
   createUrlPhoto,
   deletePhoto,
   exportPhotoLibraryBackup,
@@ -53,6 +54,27 @@ describe('photoLibrary', () => {
     expect(resolved.src).toBe('blob:local-photo')
     expect(resolved.objectUrl).toBe('blob:local-photo')
     expect(createObjectURL).toHaveBeenCalledTimes(1)
+
+    createObjectURL.mockRestore()
+  })
+
+  it('creates multiple local photos with generated prefix names', async () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:batch-photo')
+
+    const photos = await createLocalPhotos({
+      namePrefix: 'Trip',
+      files: [
+        createTestImageFile('first-image-bytes', 'image/png'),
+        createTestImageFile('second-image-bytes', 'image/jpeg'),
+      ],
+    })
+    const page = await listPhotosPage({ page: 1, pageSize: 10 })
+    const resolved = await resolvePhotoImageSrc(page.items[0]!)
+
+    expect(photos.map((photo) => photo.name)).toEqual(['Trip-1', 'Trip-2'])
+    expect(page.items).toHaveLength(2)
+    expect(page.items.map((photo) => photo.name).sort()).toEqual(['Trip-1', 'Trip-2'])
+    expect(resolved.src).toBe('blob:batch-photo')
 
     createObjectURL.mockRestore()
   })

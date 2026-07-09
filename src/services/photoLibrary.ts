@@ -276,6 +276,47 @@ export async function createLocalPhoto(input: { name: string; file: File }) {
   return photo
 }
 
+export async function createLocalPhotos(input: { namePrefix: string; files: File[] }) {
+  const namePrefix = input.namePrefix.trim()
+
+  if (!namePrefix) {
+    throw new Error('Photo name prefix is required')
+  }
+
+  if (!input.files.length) {
+    throw new Error('At least one photo file is required')
+  }
+
+  const db = await openPhotoDatabase()
+  const transaction = db.transaction([BLOB_STORE, PHOTO_STORE], 'readwrite')
+  const blobStore = transaction.objectStore(BLOB_STORE)
+  const photoStore = transaction.objectStore(PHOTO_STORE)
+
+  const photos = input.files.map((file, index) => {
+    const blobRecord: PhotoBlobRecord = {
+      id: createId(),
+      blob: new Blob([file], { type: file.type }),
+      mimeType: file.type,
+    }
+    const photo: PhotoRecord = {
+      id: createId(),
+      name: `${namePrefix}-${index + 1}`,
+      sourceType: 'local',
+      url: blobRecord.id,
+      createdAt: Date.now() + index,
+    }
+
+    blobStore.add(blobRecord)
+    photoStore.add(photo)
+
+    return photo
+  })
+
+  await transactionDone(transaction)
+
+  return photos
+}
+
 export async function listPhotosPage(input: { page: number; pageSize: number }): Promise<PhotoPage> {
   const page = Math.max(1, input.page)
   const pageSize = Math.max(1, input.pageSize)
