@@ -11,6 +11,7 @@ const {
   createLocalPhoto,
   createLocalPhotos,
   createUrlPhoto,
+  createUrlPhotos,
   deletePhoto,
   exportPhotoLibraryBackup,
   importPhotoLibraryBackup,
@@ -77,6 +78,23 @@ describe('photoLibrary', () => {
     expect(resolved.src).toBe('blob:batch-photo')
 
     createObjectURL.mockRestore()
+  })
+
+  it('creates multiple URL photos and keeps the provided names and urls', async () => {
+    const photos = await createUrlPhotos([
+      { name: 'cover.jpg', url: 'https://minio-api.h5lego.cn/images/cover.jpg' },
+      { name: 'detail/banner.png', url: 'https://minio-api.h5lego.cn/images/detail/banner.png' },
+    ])
+    const page = await listPhotosPage({ page: 1, pageSize: 10 })
+
+    expect(photos).toHaveLength(2)
+    expect(photos.map((photo) => photo.name)).toEqual(['cover.jpg', 'detail/banner.png'])
+    expect(photos.map((photo) => photo.url)).toEqual([
+      'https://minio-api.h5lego.cn/images/cover.jpg',
+      'https://minio-api.h5lego.cn/images/detail/banner.png',
+    ])
+    expect(page.items).toHaveLength(2)
+    expect(page.items.map((photo) => photo.name).sort()).toEqual(['cover.jpg', 'detail/banner.png'])
   })
 
   it('deletes local blob data when deleting a local photo', async () => {

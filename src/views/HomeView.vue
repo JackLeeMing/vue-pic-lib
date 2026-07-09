@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ElMessage, type UploadFile } from 'element-plus'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   createLocalPhotos,
   createUrlPhoto,
+  createUrlPhotos,
   deletePhoto,
   exportPhotoLibraryBackup,
   importPhotoLibraryBackup,
@@ -15,7 +16,7 @@ import {
   type ResolvedPhotoSrc,
 } from '@/services/photoLibrary'
 
-type CreateMode = 'url' | 'local'
+type CreateMode = 'url' | 'local' | 'minio'
 
 interface PhotoCard {
   photo: PhotoRecord
@@ -24,10 +25,21 @@ interface PhotoCard {
 }
 
 const PAGE_SIZE = 12
+const DEFAULT_MINIO_API_BASE = 'https://minio-api.h5lego.cn'
+const DEFAULT_MINIO_BUCKET = 'images'
+const MINIO_SETTINGS_STORAGE_KEY = 'vue-pic-lib:minio-settings'
+
+interface MinioObjectNameParseResult {
+  valid: boolean
+  names: string[]
+}
 
 const mode = ref<CreateMode>('url')
 const name = ref('')
 const imageUrl = ref('')
+const minioApiBase = ref(DEFAULT_MINIO_API_BASE)
+const minioBucket = ref(DEFAULT_MINIO_BUCKET)
+const minioObjectNames = ref('')
 const selectedFiles = ref<File[]>([])
 const cards = ref<PhotoCard[]>([])
 const page = ref(1)
@@ -42,11 +54,129 @@ const previewInitialIndex = ref(0)
 const drawerVisible = ref(false)
 const uploadResetKey = ref(0)
 
+const minioObjectNameTokens = computed(() =>
+  minioObjectNames.value
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean),
+)
+const minioObjectNameParseResult = computed(() => parseMinioObjectNameTokens(minioObjectNameTokens.value))
+const minioInvalidTokens = computed(() => minioObjectNameParseResult.value.invalidTokens)
+
 const canSubmit = computed(() => {
-  if (!name.value.trim()) return false
   if (mode.value === 'url') return Boolean(imageUrl.value.trim())
+  if (mode.value === 'minio') {
+    return (
+      Boolean(minioBucket.value.trim()) &&
+      minioObjectNameParseResult.value.names.length > 0 &&
+      minioInvalidTokens.value.length === 0
+    )
+  }
+  if (!name.value.trim()) return false
   return selectedFiles.value.length > 0
 })
+
+const minioObjectCount = computed(() => minioObjectNameParseResult.value.names.length)
+const minioPreviewUrls = computed(() => {
+  const apiBase = minioApiBase.value.trim()
+  const bucket = minioBucket.value.trim()
+
+  if (!apiBase || !bucket) {
+    return []
+  }
+
+  return minioObjectNameParseResult.value.names
+    .slice(0, 3)
+    .map((objectName) => buildMinioObjectUrl(apiBase, bucket, objectName))
+})
+const minioRemainingPreviewCount = computed(() => Math.max(0, minioObjectCount.value - 3))
+
+function parseMinioObjectNames() {
+  return minioObjectNameParseResult.value.names
+}
+
+function parseMinioObjectNameTokens(tokens: string[]) {
+  const names: string[] = []
+  const invalidTokens: string[] = []
+
+  for (const token of tokens) {
+    const parsed = expandMinioObjectNameToken(token)
+
+    if (parsed.valid) {
+      names.push(...parsed.names)
+    } else {
+      invalidTokens.push(token)
+    }
+  }
+
+  return { names, invalidTokens }
+}
+
+function buildMinioObjectUrl(apiBase: string, bucket: string, objectName: string) {
+  return `${apiBase.replace(/\/+$/, '')}/${bucket.replace(/^\/+|\/+$/g, '')}/${objectName}`
+}
+
+function expandMinioObjectNameToken(token: string): MinioObjectNameParseResult {
+  const rangeMatch = token.match(/^(.*?)(\d+)~(\d+)(?::(\d+))?(\.[^/.\s]+)$/)
+
+  if (!token.includes('~')) {
+    return { valid: true as const, names: [token] }
+  }
+
+  if (!rangeMatch) {
+    return { valid: false as const, names: [] }
+  }
+
+  const [, prefix, startRaw, endRaw, stepRaw, extension] = rangeMatch
+
+  if (!startRaw || !endRaw || !extension) {
+    return { valid: false as const, names: [] }
+  }
+
+  const start = Number(startRaw)
+  const end = Number(endRaw)
+  const stepValue = stepRaw ? Number(stepRaw) : 1
+
+  if (!Number.isInteger(start) || !Number.isInteger(end) || !Number.isInteger(stepValue)) {
+    return { valid: false as const, names: [] }
+  }
+
+  if (stepValue <= 0) {
+    return { valid: false as const, names: [] }
+  }
+
+  const step = start <= end ? stepValue : -stepValue
+  const width = Math.max(startRaw.length, endRaw.length)
+  const expanded: string[] = []
+
+  for (let value = start; step > 0 ? value <= end : value >= end; value += step) {
+    expanded.push(`${prefix}${String(value).padStart(width, '0')}${extension}`)
+  }
+
+  return { valid: true as const, names: expanded }
+}
+
+function loadMinioSettings() {
+  const stored = window.localStorage.getItem(MINIO_SETTINGS_STORAGE_KEY)
+
+  if (!stored) {
+    return
+  }
+
+  try {
+    const parsed = JSON.parse(stored) as Partial<{ apiBase: string; bucket: string }>
+
+    if (typeof parsed.apiBase === 'string' && parsed.apiBase.trim()) {
+      minioApiBase.value = parsed.apiBase
+    }
+
+    if (typeof parsed.bucket === 'string' && parsed.bucket.trim()) {
+      minioBucket.value = parsed.bucket
+    }
+  } catch {
+    window.localStorage.removeItem(MINIO_SETTINGS_STORAGE_KEY)
+  }
+}
 
 const previewCards = computed(() =>
   cards.value.filter((card) => card.resolved?.src && !card.imageError),
@@ -122,6 +252,7 @@ async function refreshWall() {
 function resetCreateForm() {
   name.value = ''
   imageUrl.value = ''
+  minioObjectNames.value = ''
   selectedFiles.value = []
   uploadResetKey.value += 1
 }
@@ -135,6 +266,21 @@ async function submitPhoto() {
   try {
     if (mode.value === 'url') {
       await createUrlPhoto({ name: name.value, url: imageUrl.value })
+    } else if (mode.value === 'minio') {
+      const apiBase = minioApiBase.value.trim()
+      const bucket = minioBucket.value.trim()
+      const objectNames = parseMinioObjectNames()
+
+      if (minioInvalidTokens.value.length > 0) {
+        throw new Error(`以下范围语法无效：${minioInvalidTokens.value.join(', ')}`)
+      }
+
+      await createUrlPhotos(
+        objectNames.map((objectName) => ({
+          name: objectName,
+          url: buildMinioObjectUrl(apiBase, bucket, objectName),
+        })),
+      )
     } else {
       await createLocalPhotos({ namePrefix: name.value, files: selectedFiles.value })
     }
@@ -278,6 +424,7 @@ function handleScroll() {
 }
 
 onMounted(() => {
+  loadMinioSettings()
   void refreshWall()
   window.addEventListener('scroll', handleScroll, { passive: true })
 })
@@ -287,8 +434,21 @@ onBeforeUnmount(() => {
   clearResolvedCards()
 })
 
+watch([minioApiBase, minioBucket], ([apiBase, bucket]) => {
+  window.localStorage.setItem(
+    MINIO_SETTINGS_STORAGE_KEY,
+    JSON.stringify({
+      apiBase,
+      bucket,
+    }),
+  )
+})
+
 defineExpose({
   handleUploadChange,
+  minioApiBase,
+  minioBucket,
+  minioObjectNames,
   mode,
   name,
   submitPhoto,
@@ -301,7 +461,7 @@ defineExpose({
       <ElEmpty
         v-if="cards.length === 0 && !isLoading"
         class="empty-state"
-        description="点击右下角按钮，添加图片链接或批量上传本地图片。"
+        description="点击右下角按钮，添加图片链接、批量上传本地图片，或从 MinIO 批量生成图片记录。"
       />
 
       <div v-else class="masonry-wall">
@@ -364,7 +524,7 @@ defineExpose({
           <div class="section-heading">
             <p class="eyebrow">Create</p>
             <h2>新增图片</h2>
-            <p>链接图片可单张保存，本地图片支持批量写入 IndexedDB。</p>
+            <p>支持单张链接、本地批量上传，以及按 MinIO 对象名批量生成链接记录。</p>
           </div>
 
           <ElForm label-position="top" @submit.prevent="submitPhoto">
@@ -372,10 +532,11 @@ defineExpose({
               <ElRadioGroup v-model="mode">
                 <ElRadioButton data-test="mode-url" label="url">图片链接</ElRadioButton>
                 <ElRadioButton data-test="mode-local" label="local">本地上传</ElRadioButton>
+                <ElRadioButton data-test="mode-minio" label="minio">MinIO</ElRadioButton>
               </ElRadioGroup>
             </ElFormItem>
 
-            <ElFormItem :label="mode === 'url' ? '图片名称' : '图片名称前缀'">
+            <ElFormItem v-if="mode !== 'minio'" :label="mode === 'url' ? '图片名称' : '图片名称前缀'">
               <ElInput
                 v-model="name"
                 data-test="name-input"
@@ -391,6 +552,54 @@ defineExpose({
                 clearable
               />
             </ElFormItem>
+
+            <template v-else-if="mode === 'minio'">
+              <ElFormItem label="MinIO API 地址">
+                <ElInput
+                  v-model="minioApiBase"
+                  data-test="minio-api-input"
+                  placeholder="https://minio-api.h5lego.cn"
+                  clearable
+                />
+              </ElFormItem>
+
+              <ElFormItem label="Bucket 名称">
+                <ElInput
+                  v-model="minioBucket"
+                  data-test="minio-bucket-input"
+                  placeholder="images"
+                  clearable
+                />
+              </ElFormItem>
+
+              <ElFormItem label="图片名称（逗号分割）">
+                <ElInput
+                  v-model="minioObjectNames"
+                  data-test="minio-objects-input"
+                  type="textarea"
+                  :rows="4"
+                  placeholder="cover.jpg, nested/banner.png, 1~100.png, 10~50.jpg"
+                />
+                <p class="upload-tip">
+                  支持逗号、换行和范围语法，例：`1~100.png`、`1~100:2.png`。
+                  当前将生成 {{ minioObjectCount }} 条图片记录。
+                </p>
+                <p v-if="minioInvalidTokens.length > 0" class="upload-tip form-warning">
+                  以下范围语法无效：{{ minioInvalidTokens.join(', ') }}
+                </p>
+                <div v-if="minioPreviewUrls.length > 0" class="minio-preview">
+                  <p class="upload-tip">预览前 {{ minioPreviewUrls.length }} 条链接：</p>
+                  <ul class="minio-preview-list">
+                    <li v-for="previewUrl in minioPreviewUrls" :key="previewUrl">
+                      {{ previewUrl }}
+                    </li>
+                  </ul>
+                  <p v-if="minioRemainingPreviewCount > 0" class="upload-tip">
+                    还有 {{ minioRemainingPreviewCount }} 条未展示。
+                  </p>
+                </div>
+              </ElFormItem>
+            </template>
 
             <ElFormItem v-else label="选择图片">
               <ElUpload

@@ -243,6 +243,45 @@ export async function createUrlPhoto(input: { name: string; url: string }) {
   return photo
 }
 
+export async function createUrlPhotos(input: Array<{ name: string; url: string }>) {
+  if (!input.length) {
+    throw new Error('At least one photo URL is required')
+  }
+
+  const photos = input.map((item, index) => {
+    const name = item.name.trim()
+    const url = item.url.trim()
+
+    if (!name) {
+      throw new Error('Photo name is required')
+    }
+
+    if (!url) {
+      throw new Error('Photo URL is required')
+    }
+
+    return {
+      id: createId(),
+      name,
+      sourceType: 'url' as const,
+      url,
+      createdAt: Date.now() + index,
+    } satisfies PhotoRecord
+  })
+
+  const db = await openPhotoDatabase()
+  const transaction = db.transaction(PHOTO_STORE, 'readwrite')
+  const photoStore = transaction.objectStore(PHOTO_STORE)
+
+  for (const photo of photos) {
+    photoStore.add(photo)
+  }
+
+  await transactionDone(transaction)
+
+  return photos
+}
+
 export async function createLocalPhoto(input: { name: string; file: File }) {
   const name = input.name.trim()
 
